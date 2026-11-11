@@ -143,7 +143,18 @@ interface MethodLogger {
   warning(message: string, properties?: Record<string, unknown>): void;
 }
 
-/** Low-level data API the runtime provides (same surface the report uses). */
+/**
+ * Low-level data API the runtime provides (same surface the model-scope report
+ * uses). This is the SANCTIONED ENUMERATION seam: the sibling high-level
+ * `readResource(instanceName)` form (see @shrug/invoiceninja's ExecuteContext)
+ * reads ONE resource by a KNOWN name, so it cannot enumerate resources whose
+ * instance names are not known a priori. hetzner-invoice writes each parsed
+ * invoice as its OWN {@link invoiceResourceName}-keyed `invoices` instance, so
+ * reading "all of my invoices" (the no-arg buildExpenseCandidates fallback)
+ * REQUIRES enumeration -- `findAllForModel` + `getContent`, exactly as
+ * invoiceninja's finopsDigest enumerates its per-scope expenseSync resources.
+ * See {@link readOwnInvoices}.
+ */
 interface DataRepo {
   findAllForModel(
     type: unknown,
@@ -310,6 +321,21 @@ function looksLikeInvoiceRecord(r: Record<string, unknown>): boolean {
  * Read the model's OWN latest `invoices` resources via the runtime data API
  * (the "reads the latest invoices resource" path). Shape-filters so the
  * `expenseCandidates` resource is never mistaken for an invoice.
+ *
+ * DATA-ACCESS RATIONALE (pub-5 adversarial-review follow-up #2): this uses the
+ * low-level `dataRepository` (findAllForModel + getContent) rather than a
+ * higher-level `readResource`/CEL `data.latest` read BY DESIGN, and it is the
+ * sanctioned path for this shape of access, not a shortcut:
+ *   - The PRIMARY path is CEL: a workflow passes `invoices`/`invoice` via
+ *     `data.latest(...)` and this fallback never runs (see collectInvoices).
+ *   - This fallback must read EVERY `invoices` instance, and those instance
+ *     names are {@link invoiceResourceName} content-keys unknown a priori -- so
+ *     a single-name `readResource(name)` / `data.latest(model, name)` cannot
+ *     reach them. Enumeration is the only option, and `findAllForModel` is the
+ *     sanctioned enumeration API (the same surface the model-scope report uses,
+ *     and the same @shrug/invoiceninja's finopsDigest uses to enumerate its
+ *     per-scope expenseSync resources). No higher-level enumeration API exists.
+ *   - Read-only: it never mutates, and shape-filters out non-invoice resources.
  */
 async function readOwnInvoices(
   context: ExecuteContext,
