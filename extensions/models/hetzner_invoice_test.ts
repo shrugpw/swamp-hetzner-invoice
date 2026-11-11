@@ -17,10 +17,13 @@ import {
   dedupeSlugs,
   detectCurrency,
   type HetznerInvoice,
+  invoiceKey,
   normalizeDate,
   parseAmount,
   parseHetznerInvoice,
+  reconcilePerProject,
   slugify,
+  stableHash,
 } from "./_lib/parse.ts";
 import { extractPdfText, looksLikePdf } from "./_lib/pdf.ts";
 import {
@@ -81,6 +84,50 @@ Deno.test("parseHetznerInvoice: per-project subtotals reconcile with the net tot
   const sum = inv.perProject.reduce((a, p) => a + p.amount, 0);
   assertEquals(Math.round(sum * 100) / 100, inv.netExclVat);
   assertEquals(inv.total, 64.5);
+  // The runtime reconciliation flag is set on the parsed record (not just a
+  // fixture assertion) so the money-write path can gate on it.
+  assertEquals(inv.reconciled, true);
+});
+
+Deno.test("reconcilePerProject: true on a matching batch, false on a dropped/misparsed line", () => {
+  const inv = parseHetznerInvoice(SYNTHETIC_USD_TEXT);
+  assertEquals(reconcilePerProject(inv.perProject, inv.netExclVat), true);
+  // A dropped line (candidates would NOT sum to the invoice) -> false.
+  assertEquals(reconcilePerProject(inv.perProject.slice(0, 2), inv.netExclVat), false);
+  // A misparsed amount (off by dollars) -> false.
+  const bent = inv.perProject.map((p, i) => i === 0 ? { ...p, amount: 4.2 } : p);
+  assertEquals(reconcilePerProject(bent, inv.netExclVat), false);
+  // Within a cent of rounding noise -> still true.
+  assertEquals(reconcilePerProject(inv.perProject, inv.netExclVat! + 0.01), true);
+});
+
+Deno.test("reconcilePerProject: null (unknown) when net total or lines are absent", () => {
+  const inv = parseHetznerInvoice(SYNTHETIC_USD_TEXT);
+  assertEquals(reconcilePerProject(inv.perProject, null), null);
+  assertEquals(reconcilePerProject([], inv.netExclVat), null);
+});
+
+Deno.test("invoiceKey: IS the number when present; a stable content surrogate when absent", () => {
+  const inv = parseHetznerInvoice(SYNTHETIC_USD_TEXT);
+  assertEquals(invoiceKey(inv), "SYNTH-2026-0001");
+
+  const base = parseHetznerInvoice(SYNTHETIC_USD_TEXT);
+  const noNumber: HetznerInvoice = { ...base, invoiceNumber: null };
+  // Deterministic + fingerprint-shaped for a number-less invoice.
+  assertEquals(invoiceKey(noNumber).startsWith("no-number-"), true);
+  assertEquals(invoiceKey(noNumber), invoiceKey({ ...base, invoiceNumber: null }));
+  // A DISTINCT number-less invoice (different period/lines) gets a DISTINCT key.
+  const other: HetznerInvoice = {
+    ...base,
+    invoiceNumber: null,
+    period: "November 2026",
+  };
+  assertEquals(invoiceKey(noNumber) === invoiceKey(other), false);
+  // Blank (whitespace) invoiceNumber is treated as absent, not a literal key.
+  assertEquals(invoiceKey({ ...base, invoiceNumber: "  " }).startsWith("no-number-"), true);
+  // stableHash is deterministic and hex.
+  assertEquals(stableHash("abc"), stableHash("abc"));
+  assertEquals(/^[0-9a-f]{8}$/.test(stableHash("abc")), true);
 });
 
 Deno.test("parseHetznerInvoice: detects EUR and parses comma-decimal amounts", () => {
@@ -308,6 +355,34 @@ Deno.test("buildExpenseCandidates: multi-invoice USD batch keeps distinct dedup 
   assertEquals(new Set(ids).size, ids.length);
 });
 
+Deno.test("buildExpenseCandidates REGRESSION: two number-less invoices sharing a slug keep DISTINCT dedup keys", () => {
+  // Both lack an invoice number and share the project slug "shrug-core-infra".
+  // Under the old `?? "unknown"` key both ids were
+  // `hetzner:unknown:shrug-core-infra` -> IN's custom_value1 dedup would collapse
+  // them and silently drop one invoice's expense. invoiceKey's content surrogate
+  // keeps them distinct.
+  const mk = (period: string): HetznerInvoice => ({
+    invoiceNumber: null,
+    customerId: "K0000000000",
+    invoiceDate: "2026-11-10",
+    period,
+    currency: "USD",
+    perProject: [{ project: "shrug-core-infra", slug: "shrug-core-infra", amount: 10 }],
+    netExclVat: 10,
+    tax: 0,
+    total: 10,
+    reconciled: true,
+  });
+  const { candidates } = buildExpenseCandidates(
+    [mk("October 2026"), mk("November 2026")],
+    { ...CAND_CFG, projectClientMap: {}, projectCategoryMap: {} },
+  );
+  const ids = candidates.map((c) => c.id as string);
+  assertEquals(ids.length, 2);
+  assertEquals(new Set(ids).size, 2); // no collision
+  assertEquals(ids.every((id) => id.startsWith("hetzner:no-number-")), true);
+});
+
 // ===========================================================================
 // TENANT WALL — END-TO-END against the REAL extended invoiceninja write path
 // ===========================================================================
@@ -444,6 +519,21 @@ Deno.test("tenant wall (L2): a malformed clientId is rejected, never POSTed", as
 Deno.test("invoiceResourceName: filesystem-safe slug of the invoice number", () => {
   const inv = parseHetznerInvoice(SYNTHETIC_USD_TEXT);
   assertEquals(invoiceResourceName(inv), "synth-2026-0001");
+});
+
+Deno.test("invoiceResourceName: number-less invoices get DISTINCT no-number instance names", () => {
+  const base = parseHetznerInvoice(SYNTHETIC_USD_TEXT);
+  const a = invoiceResourceName({ ...base, invoiceNumber: null });
+  const b = invoiceResourceName({
+    ...base,
+    invoiceNumber: null,
+    period: "November 2026",
+  });
+  // Filesystem-safe surrogate, and two distinct invoices never share an instance
+  // name (which would overwrite one with the other).
+  assertEquals(a.startsWith("no-number-"), true);
+  assertEquals(/^[a-z0-9-]+$/.test(a), true);
+  assertEquals(a === b, false);
 });
 
 Deno.test("decodeInvoice: coerces an untyped record, drops malformed project rows", () => {

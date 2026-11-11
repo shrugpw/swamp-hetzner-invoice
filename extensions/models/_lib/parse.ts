@@ -42,6 +42,15 @@ export interface HetznerInvoice {
   tax: number | null;
   /** Gross total. */
   total: number | null;
+  /**
+   * Whether the per-project subtotals reconcile with the parsed net total
+   * (excl VAT), within a one-cent tolerance. `null` when it cannot be
+   * determined (no net total parsed, or no per-project lines). A `false` means
+   * a line was mis-parsed or dropped, so the emitted per-project expense
+   * candidates would NOT sum to the invoice -- the caller must surface it before
+   * any money-write (see {@link reconcilePerProject}).
+   */
+  reconciled: boolean | null;
 }
 
 /** Symbol -> ISO code for the currencies Hetzner bills in. */
@@ -101,6 +110,77 @@ export function normalizeDate(raw: string): string | null {
   if (!m) return null;
   const [, dd, mm, yyyy] = m;
   return `${yyyy}-${mm}-${dd}`;
+}
+
+/**
+ * Reconciliation tolerance in whole cents: absorbs sub-cent float accumulation
+ * plus a single per-line rounding, while still catching a dropped or misparsed
+ * line (which is off by dollars, not cents).
+ */
+export const RECONCILE_TOLERANCE_CENTS = 1;
+
+/**
+ * Whether the per-project subtotals reconcile with the invoice-level net total
+ * (excl VAT), within {@link RECONCILE_TOLERANCE_CENTS}. Per-project amounts are
+ * net, so they are compared to `netExclVat` (NOT the gross `total`). Returns
+ * `null` when it cannot be determined -- no net total parsed, or no lines --
+ * which is an UNKNOWN, not a pass. A `false` means a line was mis-parsed or
+ * dropped: the downstream per-project expense candidates would not sum to the
+ * invoice, so the caller must surface it before any money-write. Compared in
+ * integer cents so float noise never flips the verdict.
+ */
+export function reconcilePerProject(
+  perProject: HetznerProjectLine[],
+  netExclVat: number | null,
+): boolean | null {
+  if (netExclVat === null || perProject.length === 0) return null;
+  const sumCents = Math.round(
+    perProject.reduce((acc, p) => acc + p.amount, 0) * 100,
+  );
+  const netCents = Math.round(netExclVat * 100);
+  return Math.abs(sumCents - netCents) <= RECONCILE_TOLERANCE_CENTS;
+}
+
+/**
+ * A tiny deterministic, dependency-free string hash (FNV-1a, 32-bit, hex). NOT
+ * cryptographic -- used only to derive a stable surrogate discriminator for an
+ * invoice that parsed WITHOUT an invoice number, so two DISTINCT such invoices
+ * get DISTINCT keys instead of colliding on a shared constant.
+ */
+export function stableHash(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
+/**
+ * The stable identity key for an invoice, used for BOTH the per-project dedup id
+ * (`hetzner:<key>:<slug>`) and the `invoices` resource instance name. When the
+ * invoice number parsed, it IS the key. When it did NOT (null/blank), a constant
+ * placeholder would make two distinct number-less invoices collide -- dedup
+ * would drop one line, and the resource instance name would overwrite the other.
+ * Instead derive a content fingerprint from the stable identifying fields:
+ * distinct invoices differ in date/period/lines and get distinct keys, while
+ * re-parsing the SAME invoice yields the SAME key (idempotent). `retrievedAt`
+ * and the derived `reconciled` flag are deliberately excluded so the key stays
+ * stable across re-parses.
+ */
+export function invoiceKey(inv: HetznerInvoice): string {
+  const num = inv.invoiceNumber?.trim();
+  if (num) return num;
+  const fp = stableHash([
+    inv.customerId ?? "",
+    inv.invoiceDate ?? "",
+    inv.period ?? "",
+    inv.currency ?? "",
+    inv.netExclVat ?? "",
+    inv.total ?? "",
+    ...inv.perProject.map((p) => `${p.project}=${p.amount}`),
+  ].join("|"));
+  return `no-number-${fp}`;
 }
 
 /** First capture group of `re` over `text`, trimmed, or null. */
@@ -202,6 +282,7 @@ export function parseHetznerInvoice(text: string): HetznerInvoice {
     netExclVat,
     tax,
     total,
+    reconciled: reconcilePerProject(perProject, netExclVat),
   };
 }
 

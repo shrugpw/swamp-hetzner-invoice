@@ -16,7 +16,12 @@
 
 import { z } from "npm:zod@4";
 import { extractPdfText } from "./_lib/pdf.ts";
-import { type HetznerInvoice, parseHetznerInvoice } from "./_lib/parse.ts";
+import {
+  type HetznerInvoice,
+  invoiceKey,
+  parseHetznerInvoice,
+  reconcilePerProject,
+} from "./_lib/parse.ts";
 import {
   type InvoiceSource,
   resolveSource,
@@ -105,6 +110,7 @@ const HetznerInvoiceSchema = z.object({
   netExclVat: z.number().nullable(),
   tax: z.number().nullable(),
   total: z.number().nullable(),
+  reconciled: z.boolean().nullable(),
   retrievedAt: z.string(),
 });
 
@@ -175,9 +181,14 @@ interface ExecuteResult {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/** A filesystem-safe instance name for an invoice resource. */
+/**
+ * A filesystem-safe instance name for an invoice resource, derived from
+ * {@link invoiceKey} (NOT raw invoiceNumber) so two number-less invoices get
+ * distinct `no-number-<hash>` instance names instead of both overwriting a
+ * single "invoice" instance.
+ */
 export function invoiceResourceName(inv: HetznerInvoice): string {
-  const base = (inv.invoiceNumber ?? "invoice")
+  const base = invoiceKey(inv)
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
@@ -202,6 +213,7 @@ export function decodeInvoice(
       return [{ project, slug, amount }];
     })
     : [];
+  const netExclVat = numOrNull(raw.netExclVat);
   return {
     invoiceNumber: strOrNull(raw.invoiceNumber),
     customerId: strOrNull(raw.customerId),
@@ -209,10 +221,41 @@ export function decodeInvoice(
     period: strOrNull(raw.period),
     currency: strOrNull(raw.currency),
     perProject,
-    netExclVat: numOrNull(raw.netExclVat),
+    netExclVat,
     tax: numOrNull(raw.tax),
     total: numOrNull(raw.total),
+    // Recompute rather than trust raw.reconciled so a decoded record always
+    // carries the correct verdict for its actual lines + net total.
+    reconciled: reconcilePerProject(perProject, netExclVat),
   };
+}
+
+/**
+ * Emit a LOUD warning for every invoice whose per-project lines do NOT reconcile
+ * with its parsed net total (`reconciled === false`) -- a mis-parsed or dropped
+ * line means the emitted per-project candidates would not sum to the invoice, so
+ * it must be verified before any money-write. An unknown verdict (`null`:
+ * no net total parsed, or no lines) is NOT warned, only a hard mismatch.
+ */
+function warnUnreconciled(
+  invoices: HetznerInvoice[],
+  logger: MethodLogger,
+): void {
+  for (const inv of invoices) {
+    if (inv.reconciled !== false) continue;
+    const sum = inv.perProject.reduce((acc, p) => acc + p.amount, 0);
+    logger.warning(
+      "Hetzner invoice {number} does NOT reconcile: per-project sum {sum} != " +
+        "net total {net}. A line was likely mis-parsed or dropped; the emitted " +
+        "expense candidates will not sum to the invoice. Verify before any " +
+        "money-write.",
+      {
+        number: inv.invoiceNumber ?? "(no number)",
+        sum: Math.round(sum * 100) / 100,
+        net: inv.netExclVat,
+      },
+    );
+  }
 }
 
 /** Parse a source's bytes into a HetznerInvoice and write the `invoices` resource. */
@@ -231,6 +274,7 @@ async function ingest(
       cur: inv.currency ?? "(undetected)",
     },
   );
+  warnUnreconciled([inv], context.logger);
   const handle = await context.writeResource(
     "invoices",
     invoiceResourceName(inv),
@@ -439,6 +483,9 @@ export const model = {
               "first, or pass `invoices`/`invoice` via CEL.",
           );
         }
+        // Surface any invoice whose lines don't sum to its net total BEFORE
+        // building the candidates that feed the money-write.
+        warnUnreconciled(invoices, context.logger);
         const candCfg: CandidatesConfig = {
           currencyId: cfg.currencyId,
           vendorId: cfg.vendorId,

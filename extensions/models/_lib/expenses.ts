@@ -20,7 +20,7 @@
 // report.
 // ---------------------------------------------------------------------------
 
-import type { HetznerInvoice } from "./parse.ts";
+import { type HetznerInvoice, invoiceKey } from "./parse.ts";
 
 /** The display name bound to the Hetzner vendor id in the Mapping. */
 export const HETZNER_VENDOR = "Hetzner";
@@ -184,7 +184,10 @@ export function buildExpenseCandidates(
       // collapsing every line to fallbackCategoryId.
       if (categoryId !== null) categories[line.project] = categoryId;
 
-      const id = `hetzner:${inv.invoiceNumber ?? "unknown"}:${line.slug}`;
+      // Dedup id keyed on invoiceKey (not raw invoiceNumber): a number-less
+      // invoice gets a content-fingerprint surrogate so two distinct such
+      // invoices never collide on a shared "unknown" and silently dedup away.
+      const id = `hetzner:${invoiceKey(inv)}:${line.slug}`;
       const candidate: Record<string, unknown> = {
         id, // -> custom_value1 (dedup) AND transaction_reference
         source: CANDIDATE_SOURCE,
