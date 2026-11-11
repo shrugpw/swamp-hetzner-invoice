@@ -84,6 +84,46 @@ export const SYNTHETIC_SLUG_COLLISION_TEXT = [
   "Total 30.00",
 ].join("\n");
 
+/**
+ * A synthetic reproduction of a REAL Hetzner invoice's extracted-text SHAPE: the
+ * multi-column Overview table exactly as `unpdf` emits it -- a `Service Period
+ * Total (excl. VAT) Tax Total` COLUMN-HEADER row, then one five-column row per
+ * project (`<label> MM/YYYY $ <net> $ <tax> $ <gross>`, with the `$ 0.00O0` glyph
+ * noise pdf.js produces in the zero-tax column), a three-column `Total` summary
+ * row, then the per-project DETAIL tables (with their own `Subtotal (excl. VAT)`
+ * lines) and a bank/registration footer carrying a `VAT Reg. No.`. All values are
+ * INVENTED. This is the structure that broke the first-generation parser: the
+ * header row's `Tax`/`Total` words closed the table before any project row read,
+ * and `Subtotal`/`VAT Reg. No.` leaked into the net/tax figures.
+ */
+export const SYNTHETIC_USD_MULTICOL_TEXT = [
+  "Hetzner Online GmbH",
+  "Invoice no. SYNTH-2026-0100",
+  "Invoice date 20/10/2026",
+  "Customer ID K0000000000",
+  "Overview",
+  "Service Period Total (excl. VAT) Tax Total",
+  "synth-dedicated 09/2026 $ 100.00 $ 0.00O0 $ 100.00",
+  'Project "synth-passthrough" 09/2026 $ 50.00 $ 0.00O0 $ 50.00',
+  'Project "synth-core" 09/2026 $ 25.00 $ 0.00O0 $ 25.00',
+  "Storage 09/2026 $ 10.00 $ 0.00O0 $ 10.00",
+  "Total $ 185.00 $ 0.00 $ 185.00",
+  "Tax code Tax rate Total (excl. VAT) Tax Total",
+  "O0 0 % $ 185.00 $ 0.00 $ 185.00",
+  "Total $ 185.00 $ 0.00 $ 185.00",
+  "synth-dedicated (09/2026)",
+  "1 1 Server Auction Months 1 $ 100.0000 $ 100.0000",
+  "Subtotal (excl. VAT) $ 100.00",
+  'Project "synth-passthrough" (09/2026)',
+  "2 1 CPX21 Cloud Server Months 1 $ 50.0000 $ 50.0000",
+  "Subtotal (excl. VAT) $ 50.00",
+  "Hetzner Online GmbH Industriestr. 25 Bank details:",
+  "VAT Reg. No.: DE000000000 info@example.com | www.example.com",
+].join("\n");
+
+/** The synthetic passthrough project label in the multi-column fixture. */
+export const MULTICOL_PASSTHROUGH_PROJECT = 'Project "synth-passthrough"';
+
 /** The synthetic passthrough-client project label present in the USD fixtures. */
 export const PASSTHROUGH_PROJECT = "acme-passthrough-web";
 /** A synthetic IN client hashid (valid charset) for the passthrough project. */

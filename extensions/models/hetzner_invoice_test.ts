@@ -47,10 +47,12 @@ import {
 } from "../../../invoiceninja/extensions/models/invoiceninja.ts";
 
 import {
+  MULTICOL_PASSTHROUGH_PROJECT,
   PASSTHROUGH_CLIENT_ID,
   PASSTHROUGH_PROJECT,
   SYNTHETIC_EUR_TEXT,
   SYNTHETIC_SLUG_COLLISION_TEXT,
+  SYNTHETIC_USD_MULTICOL_TEXT,
   SYNTHETIC_USD_TEXT,
   SYNTHETIC_USD_TEXT_2,
 } from "./_fixtures/synthetic_invoice_text.ts";
@@ -93,12 +95,20 @@ Deno.test("reconcilePerProject: true on a matching batch, false on a dropped/mis
   const inv = parseHetznerInvoice(SYNTHETIC_USD_TEXT);
   assertEquals(reconcilePerProject(inv.perProject, inv.netExclVat), true);
   // A dropped line (candidates would NOT sum to the invoice) -> false.
-  assertEquals(reconcilePerProject(inv.perProject.slice(0, 2), inv.netExclVat), false);
+  assertEquals(
+    reconcilePerProject(inv.perProject.slice(0, 2), inv.netExclVat),
+    false,
+  );
   // A misparsed amount (off by dollars) -> false.
-  const bent = inv.perProject.map((p, i) => i === 0 ? { ...p, amount: 4.2 } : p);
+  const bent = inv.perProject.map((p, i) =>
+    i === 0 ? { ...p, amount: 4.2 } : p
+  );
   assertEquals(reconcilePerProject(bent, inv.netExclVat), false);
   // Within a cent of rounding noise -> still true.
-  assertEquals(reconcilePerProject(inv.perProject, inv.netExclVat! + 0.01), true);
+  assertEquals(
+    reconcilePerProject(inv.perProject, inv.netExclVat! + 0.01),
+    true,
+  );
 });
 
 Deno.test("reconcilePerProject: null (unknown) when net total or lines are absent", () => {
@@ -115,7 +125,10 @@ Deno.test("invoiceKey: IS the number when present; a stable content surrogate wh
   const noNumber: HetznerInvoice = { ...base, invoiceNumber: null };
   // Deterministic + fingerprint-shaped for a number-less invoice.
   assertEquals(invoiceKey(noNumber).startsWith("no-number-"), true);
-  assertEquals(invoiceKey(noNumber), invoiceKey({ ...base, invoiceNumber: null }));
+  assertEquals(
+    invoiceKey(noNumber),
+    invoiceKey({ ...base, invoiceNumber: null }),
+  );
   // A DISTINCT number-less invoice (different period/lines) gets a DISTINCT key.
   const other: HetznerInvoice = {
     ...base,
@@ -124,7 +137,10 @@ Deno.test("invoiceKey: IS the number when present; a stable content surrogate wh
   };
   assertEquals(invoiceKey(noNumber) === invoiceKey(other), false);
   // Blank (whitespace) invoiceNumber is treated as absent, not a literal key.
-  assertEquals(invoiceKey({ ...base, invoiceNumber: "  " }).startsWith("no-number-"), true);
+  assertEquals(
+    invoiceKey({ ...base, invoiceNumber: "  " }).startsWith("no-number-"),
+    true,
+  );
   // stableHash is deterministic and hex.
   assertEquals(stableHash("abc"), stableHash("abc"));
   assertEquals(/^[0-9a-f]{8}$/.test(stableHash("abc")), true);
@@ -137,6 +153,40 @@ Deno.test("parseHetznerInvoice: detects EUR and parses comma-decimal amounts", (
   // "17,50" (EU decimal comma) parses as 17.5 so EUR spend is visible in the
   // read-only report, even though EUR expense sync is rejected by the guard.
   assertEquals(inv.perProject[0].amount, 17.5);
+});
+
+Deno.test("parseHetznerInvoice: real multi-column Overview (header row + 5 columns + detail/footer)", () => {
+  const inv = parseHetznerInvoice(SYNTHETIC_USD_MULTICOL_TEXT);
+  assertEquals(inv.currency, "USD");
+  // The column-header row (`Service Period Total (excl. VAT) Tax Total`) must NOT
+  // close the table: all four project rows parse (the first-gen parser dropped
+  // every one and returned []).
+  assertEquals(inv.perProject.map((p) => p.project), [
+    "synth-dedicated",
+    'Project "synth-passthrough"',
+    'Project "synth-core"',
+    "Storage",
+  ]);
+  // Net is the FIRST money column (`Total (excl. VAT)`), never the trailing gross
+  // and never the `$ 0.00O0`-noised tax column.
+  assertEquals(inv.perProject.map((p) => p.amount), [100, 50, 25, 10]);
+  // netExclVat comes from the three-column Overview SUMMARY row (185), proving a
+  // later detail-section `Subtotal (excl. VAT) $ 100.00` did NOT leak in as the
+  // net, and `tax` is the real 0 -- not the `VAT Reg. No.` registration number.
+  assertEquals(inv.netExclVat, 185);
+  assertEquals(inv.tax, 0);
+  assertEquals(inv.total, 185);
+  assertEquals(inv.reconciled, true);
+});
+
+Deno.test("parseHetznerInvoice: multi-column passthrough row keys to a stable slug", () => {
+  const inv = parseHetznerInvoice(SYNTHETIC_USD_MULTICOL_TEXT);
+  const pass = inv.perProject.find((p) =>
+    p.project === MULTICOL_PASSTHROUGH_PROJECT
+  )!;
+  assertEquals(pass.project, 'Project "synth-passthrough"');
+  assertEquals(pass.slug, "project-synth-passthrough");
+  assertEquals(pass.amount, 50);
 });
 
 Deno.test("slugify + dedupeSlugs: N distinct keys for N rows (F5)", () => {
@@ -201,7 +251,10 @@ Deno.test("ImapSource is a gated stub until pub-4", async () => {
 });
 
 Deno.test("resolveSource selects by input; throws when none given", () => {
-  assertEquals(resolveSource({ bytesBase64: btoa("x") }) instanceof BytesSource, true);
+  assertEquals(
+    resolveSource({ bytesBase64: btoa("x") }) instanceof BytesSource,
+    true,
+  );
   assertEquals(resolveSource({ filePath: "/x" }) instanceof FileSource, true);
   assertEquals(resolveSource({ imap: { uid: 1 } }) instanceof ImapSource, true);
   assertThrows(() => resolveSource({}), Error, "no source given");
@@ -329,7 +382,10 @@ Deno.test("buildExpenseCandidates: USD guard THROWS on a mixed-currency batch (H
 });
 
 Deno.test("assertSingleExpectedCurrency: fail-closed on undetected currency", () => {
-  const unknown = [{ ...parseHetznerInvoice(SYNTHETIC_USD_TEXT), currency: null }];
+  const unknown = [{
+    ...parseHetznerInvoice(SYNTHETIC_USD_TEXT),
+    currency: null,
+  }];
   assertThrows(() => assertSingleExpectedCurrency(unknown, "USD"), Error);
 });
 
@@ -367,7 +423,11 @@ Deno.test("buildExpenseCandidates REGRESSION: two number-less invoices sharing a
     invoiceDate: "2026-11-10",
     period,
     currency: "USD",
-    perProject: [{ project: "shrug-core-infra", slug: "shrug-core-infra", amount: 10 }],
+    perProject: [{
+      project: "shrug-core-infra",
+      slug: "shrug-core-infra",
+      amount: 10,
+    }],
     netExclVat: 10,
     tax: 0,
     total: 10,
@@ -439,7 +499,10 @@ function writeFetcher(): { f: FetchLike; posts: Rec[]; calls: Rec[] } {
 }
 
 Deno.test("tenant wall: passthrough candidate POSTs client_id, action=created (C1+L2)", async () => {
-  const { candidates, mapping } = buildExpenseCandidates(usdInvoices(), CAND_CFG);
+  const { candidates, mapping } = buildExpenseCandidates(
+    usdInvoices(),
+    CAND_CFG,
+  );
   const passthrough = candidates.find((c) =>
     c.rawCategory === PASSTHROUGH_PROJECT
   )!;
@@ -463,16 +526,29 @@ Deno.test("tenant wall: passthrough candidate POSTs client_id, action=created (C
   // key in custom_value1 + transaction_reference, category per project.
   assertEquals(body.vendor_id, "vend-hetzner");
   assertEquals(body.date, "2026-11-10");
-  assertEquals(body.custom_value1, "hetzner:SYNTH-2026-0001:acme-passthrough-web");
+  assertEquals(
+    body.custom_value1,
+    "hetzner:SYNTH-2026-0001:acme-passthrough-web",
+  );
   assertEquals(body.transaction_reference, body.custom_value1);
   assertEquals(body.category_id, "cat-hosting"); // not the fallback
 });
 
 Deno.test("tenant wall: Shrug-own candidate POSTs NO client_id, category per project", async () => {
-  const { candidates, mapping } = buildExpenseCandidates(usdInvoices(), CAND_CFG);
+  const { candidates, mapping } = buildExpenseCandidates(
+    usdInvoices(),
+    CAND_CFG,
+  );
   const own = candidates.find((c) => c.rawCategory === "shrug-core-infra")!;
   const { f, posts } = writeFetcher();
-  const r = await upsertExpense(IN_CFG, own, mapping as Mapping, false, f, new Set());
+  const r = await upsertExpense(
+    IN_CFG,
+    own,
+    mapping as Mapping,
+    false,
+    f,
+    new Set(),
+  );
   assertEquals(r.action, "created");
   const body = posts[0].body!;
   assertEquals("client_id" in body, false); // opex: no tenant attribution
@@ -480,26 +556,44 @@ Deno.test("tenant wall: Shrug-own candidate POSTs NO client_id, category per pro
 });
 
 Deno.test("tenant wall: an unmapped Shrug-own project falls back to fallbackCategoryId", async () => {
-  const { candidates, mapping } = buildExpenseCandidates(usdInvoices(), CAND_CFG);
-  const sandbox = candidates.find((c) => c.rawCategory === "shrug-lab-sandbox")!;
+  const { candidates, mapping } = buildExpenseCandidates(
+    usdInvoices(),
+    CAND_CFG,
+  );
+  const sandbox = candidates.find((c) =>
+    c.rawCategory === "shrug-lab-sandbox"
+  )!;
   const { f, posts } = writeFetcher();
   await upsertExpense(IN_CFG, sandbox, mapping as Mapping, false, f, new Set());
   assertEquals(posts[0].body!.category_id, "cat-fallback");
 });
 
 Deno.test("tenant wall REGRESSION (C1): a candidate missing direction/status is skipped non-candidate", async () => {
-  const { candidates, mapping } = buildExpenseCandidates(usdInvoices(), CAND_CFG);
+  const { candidates, mapping } = buildExpenseCandidates(
+    usdInvoices(),
+    CAND_CFG,
+  );
   const broken = { ...candidates[0] };
   delete broken.direction; // simulate the cycle-2 bug
   const { f, posts } = writeFetcher();
-  const r = await upsertExpense(IN_CFG, broken, mapping as Mapping, false, f, new Set());
+  const r = await upsertExpense(
+    IN_CFG,
+    broken,
+    mapping as Mapping,
+    false,
+    f,
+    new Set(),
+  );
   assertEquals(r.action, "skip");
   assertEquals(r.reason, "non-candidate");
   assertEquals(posts.length, 0); // nothing written
 });
 
 Deno.test("tenant wall (L2): a malformed clientId is rejected, never POSTed", async () => {
-  const { candidates, mapping } = buildExpenseCandidates(usdInvoices(), CAND_CFG);
+  const { candidates, mapping } = buildExpenseCandidates(
+    usdInvoices(),
+    CAND_CFG,
+  );
   // Hand-inject a bad clientId past the build-time guard to prove invoiceninja's
   // OWN mapTxnToExpense charset gate rejects it at the write path.
   const bad = { ...candidates[0], clientId: "../../users/5" };

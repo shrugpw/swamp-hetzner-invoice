@@ -95,6 +95,32 @@ export function parseAmount(raw: string): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+/** The first money token in `s` with its index, or null when there is none. */
+export function firstAmount(
+  s: string,
+): { value: number; index: number } | null {
+  const m = s.match(/-?\d[\d.,]*\d|-?\d/);
+  if (!m || m.index === undefined) return null;
+  const v = parseAmount(m[0]);
+  return v === null ? null : { value: v, index: m.index };
+}
+
+/**
+ * Every money amount in a line, in printed order. A real Hetzner Overview row is
+ * `<label> <MM/YYYY> <net> <tax> <gross>` (five columns), so a data/summary row
+ * carries several amounts; a simple 2-column fixture carries one. Used to tell a
+ * column-header row (ZERO amounts -> never closes the table) from a totals row,
+ * and to pick the net/tax/gross columns off the Overview summary row.
+ */
+export function allAmounts(line: string): number[] {
+  const out: number[] = [];
+  for (const m of line.matchAll(/-?\d[\d.,]*\d|-?\d/g)) {
+    const v = parseAmount(m[0]);
+    if (v !== null) out.push(v);
+  }
+  return out;
+}
+
 /** Slugify a project label: lowercase, non-alnum -> `-`, trimmed + collapsed. */
 export function slugify(label: string): string {
   return label
@@ -209,9 +235,6 @@ const NET_RE = /\b(?:net\s+total|total\s+excl|subtotal|net\s+amount)\b/i;
 const TAX_RE = /\b(?:VAT|tax|sales\s*tax)\b/i;
 const TOTAL_RE = /\b(?:total)\b/i;
 
-/** A row that is amount-bearing: a trailing US/EU number, optional symbol/ISO. */
-const ROW_RE = /^(.*?)\s+(-?\d[\d.,]*\d|-?\d)\s*(?:[A-Z]{3}|[$€£])?\.?$/;
-
 /**
  * Parse extracted invoice text into a {@link HetznerInvoice}. Line-structured:
  * the Overview region is the lines between the `Overview` header and the first
@@ -233,7 +256,12 @@ export function parseHetznerInvoice(text: string): HetznerInvoice {
     /Invoice\s+date\s*:?\s*(\d{2}\/\d{2}\/\d{4})/i,
   );
   const invoiceDate = dateRaw ? normalizeDate(dateRaw) : null;
-  const period = firstMatch(text, /Period\s*:?\s*([^\s].*?)\s*$/im);
+  // Anchor `Period` to the START of a line: a real invoice-level period line is
+  // `Period October 2026`, whereas a multi-column Overview's column-header row
+  // has `Period` MID-line (`Service Period Total (excl. VAT) Tax Total`) -- an
+  // un-anchored match there captured the trailing header cells as the period.
+  // No start-of-line `Period` -> null (honest "not found"), never header noise.
+  const period = firstMatch(text, /^Period\s*:?\s*([^\s].*?)\s*$/im);
   const currency = detectCurrency(text);
 
   // Locate the Overview table header.
@@ -247,26 +275,60 @@ export function parseHetznerInvoice(text: string): HetznerInvoice {
     let inTable = true;
     for (let i = overviewIdx + 1; i < lines.length; i++) {
       const line = lines[i];
-      const rowMatch = line.match(ROW_RE);
-      const isNet = NET_RE.test(line);
-      const isTax = TAX_RE.test(line);
-      const isTotal = TOTAL_RE.test(line);
-      // A totals keyword closes the per-project table; capture the summary
-      // figures from the totals block that follows.
+      const amounts = allAmounts(line);
+      // A row with NO amount is the Overview COLUMN-HEADER (`Service Period Total
+      // (excl. VAT) Tax Total`) or layout noise. It must NEVER close the table:
+      // the header literally contains the words `Tax`/`Total`, and the old code
+      // let those keywords trip the table-close before a single project row was
+      // read -- so every row was dropped. Skipping amountless rows is what lets a
+      // real multi-column Overview parse at all.
+      if (amounts.length === 0) continue;
+
+      // Split the row at its billing-period token (`MM/YYYY`) when present -- a
+      // real five-column row is `<label> MM/YYYY <net> <tax> <gross>` -- else at
+      // the first amount (a simple 2-column `<label> <amount>` fixture row). The
+      // LABEL drives totals-keyword classification; the project net is the FIRST
+      // money column after the period (the `Total (excl. VAT)` column), never the
+      // trailing gross.
+      const periodM = line.match(/\b\d{2}\/\d{4}\b/);
+      const splitIdx = periodM && periodM.index !== undefined
+        ? periodM.index
+        : (firstAmount(line)?.index ?? line.length);
+      const label = line.slice(0, splitIdx).trim();
+      const after = periodM && periodM.index !== undefined
+        ? line.slice(periodM.index + periodM[0].length)
+        : line.slice(splitIdx);
+      const net = firstAmount(after)?.value ?? amounts[0];
+
+      const isNet = NET_RE.test(label);
+      const isTax = TAX_RE.test(label);
+      const isTotal = TOTAL_RE.test(label);
+      // A totals-keyword LABEL closes the per-project table and feeds the summary
+      // block. The real Overview summary is ONE row with three money columns
+      // (`Total  <net>  <tax>  <gross>`); a simple fixture splits them across
+      // single-amount `Net total` / `VAT` / `Total` lines. Handle both. The
+      // `=== null` guards stop a later detail-section `Subtotal (excl. VAT)` or
+      // `VAT Reg. No.` line from overwriting a figure already taken here.
       if (isNet || isTax || isTotal) {
         inTable = false;
-        const amt = rowMatch ? parseAmount(rowMatch[2]) : parseAmount(line);
-        if (isNet && netExclVat === null) netExclVat = amt;
-        else if (isTax && tax === null) tax = amt;
-        else if (isTotal && total === null) total = amt;
+        if (amounts.length >= 3) {
+          if (netExclVat === null) netExclVat = amounts[0];
+          if (tax === null) tax = amounts[1];
+          if (total === null) total = amounts[amounts.length - 1];
+        } else {
+          if (isNet && netExclVat === null) netExclVat = amounts[0];
+          else if (isTax && tax === null) tax = amounts[0];
+          else if (isTotal && total === null) total = amounts[0];
+        }
+        // Once the summary is fully captured, stop: everything below the Overview
+        // (per-project detail tables, the bank/VAT-registration footer) can only
+        // corrupt the figures now.
+        if (netExclVat !== null && tax !== null && total !== null) break;
         continue;
       }
-      if (inTable && rowMatch) {
-        const label = rowMatch[1].trim();
-        const amount = parseAmount(rowMatch[2]);
-        if (label.length > 0 && amount !== null) {
-          perProject.push({ project: label, slug: slugify(label), amount });
-        }
+
+      if (inTable && label.length > 0 && net !== null) {
+        perProject.push({ project: label, slug: slugify(label), amount: net });
       }
     }
   }
